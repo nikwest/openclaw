@@ -217,58 +217,170 @@ Remote nodes follow the same governance model:
 
 ### 2.2 RBAC Data Model
 
-The configuration lives at `/etc/security/rootasrole.json` (protected by `chattr +i`):
+The configuration lives at `/etc/security/rootasrole.json` (protected by `chattr +i`). Current version: 3.3.0.
 
 ```
-Policy
-├── Options (global: timeout, path, env defaults)
+Policy (version, storage, options, roles[])
+├── Storage: { method: "json"|"cbor", settings: { path, immutable } }
+├── Options (global — inherited by roles and tasks unless overridden)
+│   ├── timeout: { type: "ppid"|"tty"|"uid", duration: "HH:MM:SS" }
+│   ├── path: { default: "delete"|"keep-safe"|"inherit", add: string[] }
+│   ├── env: { default: "delete"|"keep"|"inherit", keep, check, delete, set }
+│   ├── authentication: "perform" | "skip"
+│   ├── bounding: "strict" | "ignore" | "inherit"
+│   └── umask: octal
 └── Roles[]
     ├── name: string
-    ├── actors: User[] | Group[]
+    ├── actors: [{ type: "user"|"group", name: string }]
+    ├── parents: string[]              (role hierarchy — inherit parent permissions)
+    ├── ssd: string[]                  (static separation of duties — conflicting roles)
     └── Tasks[]
         ├── name: string
         ├── purpose: string
         ├── cred:
-        │   ├── setuid: User | User[] | { fallback, default, del }
-        │   ├── setgid: Group | Group[]
-        │   └── capabilities: Cap[] | "all" (with possible exclusions)
-        ├── commands: CommandSpec[]
-        │   ├── binary: glob pattern (e.g., "/usr/bin/*")
-        │   └── args: PCRE2 regex (e.g., "^--verbose$")
-        └── options:
-            ├── env: { default, add, check, del, set }
-            ├── timeout: { type, duration }
-            ├── authentication: skip | required
-            └── umask: octal
+        │   ├── setuid: string | string[] | { fallback, default, add, sub }
+        │   ├── setgid: string | string[] | { fallback, default, add, sub }
+        │   └── capabilities: Cap[] | { default: "all"|"none", add: Cap[], sub: Cap[] }
+        ├── commands: "all" | CommandSpec[]
+        │   └── CommandSpec: "<binary-glob> <args-regex>"
+        │       ├── binary: glob pattern (e.g., "/usr/bin/*")
+        │       ├── args: PCRE2 regex (e.g., "^--verbose$")
+        │       └── optional: { hash_type, hash } for integrity verification
+        └── options: (task-level overrides — same structure as global)
 ```
 
-### 2.3 Command Matching
+Options follow a three-tier inheritance: task > role > global (most specific wins).
 
-RootAsRole uses a two-part matching system:
-
-1. **Binary path matching** — glob patterns against the executable path
-   - Example: `/usr/bin/systemctl` (exact), `/usr/bin/*` (any binary in `/usr/bin`)
-2. **Argument matching** — PCRE2 regex against the full argument string
-   - Example: `^reboot$` (only the word "reboot"), `^--force\s+/dev/sd[a-z]$`
-   - Example: `^.*$` (any arguments — used for unrestricted commands)
-
-The default configuration illustrates this:
+**Default configuration** creates one role (`r_root`) with two tasks:
 
 ```json
 {
-  "commands": { "default": "all" }
+  "name": "t_root",
+  "purpose": "access to every commands",
+  "cred": {
+    "setuid": { "fallback": "root", "default": "all" },
+    "setgid": { "fallback": "root", "default": "all" },
+    "capabilities": { "default": "all", "sub": ["CAP_LINUX_IMMUTABLE"] }
+  },
+  "commands": "all"
 }
 ```
 
-For the `chsr` task:
-
 ```json
 {
+  "name": "t_chsr",
+  "purpose": "Configure RootAsRole",
+  "cred": {
+    "setuid": "root",
+    "setgid": "root",
+    "capabilities": ["CAP_LINUX_IMMUTABLE"]
+  },
   "commands": ["/usr/bin/chsr ^.*$"]
 }
 ```
 
-Here `/usr/bin/chsr` is the binary path (glob) and `^.*$` is the argument regex.
+This separation ensures that `t_root` can do everything except modify the policy, and `t_chsr` can only modify the policy.
+
+### 2.3 Command Matching
+
+RootAsRole uses a two-part matching system. Each command specification is a single string combining the binary path and argument pattern:
+
+```
+"<binary-glob> <args-regex-or-literal>"
+```
+
+**Part 1: Binary path** — glob patterns against the executable path
+- `/usr/bin/systemctl` — exact binary
+- `/usr/bin/*` — any binary in `/usr/bin`
+
+**Part 2: Arguments** — either PCRE2 regex or literal string
+- If the argument portion starts with `^` and ends with `$`, it is treated as a PCRE2 regex
+- Otherwise, it is treated as a literal space-separated argument list
+
+**PCRE2 regex rules:**
+- Must begin with `^` and end with `$` to anchor the entire argument string
+- `^.*$` — match any arguments (unrestricted)
+- `^-l( -a)?$` — match `-l` or `-l -a`, but NOT `-a -l` (order matters)
+- `^restart apache2$` — match only `restart apache2`
+- More constrained patterns (e.g., `^reg.*ex$`) take precedence over `^.*$`
+
+**Examples:**
+
+```
+"/usr/bin/ls -al"                         → literal: only "ls -al" exactly
+"/usr/bin/cat ^.*$"                       → regex: cat with any arguments
+"/usr/bin/systemctl ^restart apache2$"    → regex: only "systemctl restart apache2"
+"/usr/bin/chsr ^.*$"                      → regex: chsr with any arguments
+```
+
+**Matching precision hierarchy** (when multiple rules match):
+1. Exact path + literal arguments (most specific)
+2. Exact path + regex arguments
+3. Glob path + literal arguments
+4. Glob path + regex arguments
+5. `"all"` (least specific)
+
+**Binary integrity verification** (optional):
+
+```json
+{
+  "command": "/usr/bin/cat superfile",
+  "hash_type": "sha256",
+  "hash": "3b77deacba25588..."
+}
+```
+
+Supported hash algorithms: SHA-224, SHA-256, SHA-384, SHA-512.
+
+### 2.3.1 The `chsr` Configuration CLI
+
+`chsr` provides a structured command hierarchy for managing policy (analogous to `ip` command style):
+
+```bash
+# Role management
+chsr role r_webadmin add                    # create role
+chsr role r_webadmin grant -u alice         # grant to user
+chsr role r_webadmin grant -g developers    # grant to group
+
+# Task management
+chsr role r_webadmin task t_restart add     # create task
+
+# Command allow/deny within a task
+chsr role r_webadmin task t_restart command setpolicy deny-all
+chsr role r_webadmin task t_restart command whitelist add "/usr/bin/systemctl ^restart apache2$"
+chsr role r_webadmin task t_restart command blacklist add "/usr/bin/rm"
+
+# Capabilities per task
+chsr role r_webadmin task t_restart credentials caps setpolicy deny-all
+chsr role r_webadmin task t_restart credentials caps whitelist add CAP_NET_BIND_SERVICE
+
+# Options at any level (global, role, or task)
+chsr options env setpolicy delete-all
+chsr role r_webadmin task t_restart options authentication skip
+```
+
+### 2.3.2 The `dosr` Execution Command
+
+`dosr` ("Do Switch Role") executes commands with role-based privileges:
+
+```bash
+dosr [OPTIONS] [COMMAND]...
+  -r, --role <ROLE>          # select role
+  -t, --task <TASK>          # select task (requires --role)
+  -u, --user <USER>          # execute as specific user
+  -g, --group <GROUP>        # execute as specific group(s)
+  -E, --preserve-env         # retain environment variables
+  -i, --info                 # display execution context (dry run)
+```
+
+Examples:
+
+```bash
+dosr ls                                                  # auto-match role/task
+dosr -r r_admin -t t_restart systemctl restart apache2   # explicit role+task
+dosr -u www-data /usr/sbin/apache2ctl graceful           # run as www-data
+dosr -E make install                                     # preserve env
+```
 
 ### 2.4 Linux Capabilities
 
@@ -278,14 +390,44 @@ Instead of granting full root, RootAsRole assigns specific Linux kernel capabili
 {
   "capabilities": {
     "default": "all",
-    "del": ["CAP_LINUX_IMMUTABLE"]
+    "sub": ["CAP_LINUX_IMMUTABLE"]
   }
 }
 ```
 
-The `capable` tool (eBPF-based) can analyze a running program to detect exactly which capabilities it needs — eliminating guesswork.
+Three specification modes:
+- **Allow-all minus exclusions:** `{ "default": "all", "sub": ["CAP_LINUX_IMMUTABLE"] }`
+- **Deny-all plus additions:** `{ "default": "none", "add": ["CAP_NET_BIND_SERVICE"] }`
+- **Explicit list:** `["CAP_LINUX_IMMUTABLE"]`
 
-Key security property: The default `t_root` task grants all capabilities **except** `CAP_LINUX_IMMUTABLE`. Only the dedicated `t_chsr` task gets `CAP_LINUX_IMMUTABLE`. This prevents general administrators from modifying the RootAsRole policy file (which is `chattr +i` protected).
+The `bounding` option controls capability escalation:
+- `strict` (default): Capabilities not granted are dropped from the bounding set — child processes cannot acquire them
+- `ignore`: Bounding set unmodified (less secure, needed for edge cases)
+
+At execution time, `dosr`:
+1. Matches the command against configured roles/tasks
+2. Authenticates the user (via PAM, if required)
+3. Sets process uid/gid per the task's credential spec
+4. Injects only the specified capabilities into the process
+5. With `bounding: strict`, drops all other capabilities from the bounding set
+6. The command runs with precisely the capabilities it needs
+
+### 2.4.1 The `capable` Tool (eBPF-Based Capability Detection)
+
+`capable` uses eBPF to detect which Linux capabilities a program actually requires:
+
+```bash
+$ capable -j apt install nginx
+["CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT"]
+```
+
+How it works:
+1. Hooks into the kernel's capability verification via eBPF
+2. Creates an unprivileged namespace for the target program
+3. Monitors all capability checks the kernel performs
+4. Reports the set of requested capabilities
+
+**Caveats:** Many programs request `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH` even when not strictly needed. Different capabilities can provide overlapping kernel features. The tool is described as "not quite ready for daily production use" and lives in a separate repository.
 
 ### 2.5 Policy Immutability
 
@@ -312,15 +454,28 @@ This is relevant for OpenClaw where command evaluation happens on every exec too
 
 | Feature | RootAsRole | sudo | doas |
 |---------|-----------|------|------|
-| Access control model | RBAC | ACL | ACL |
-| Capabilities support | Per-task | No | No |
-| Role hierarchy | Yes | No | No |
+| Access control model | RBAC (roles, hierarchy, SoD) | ACL (user rules) | ACL (simplified) |
+| Capabilities support | Per-task granular | No | No |
+| Role hierarchy | Yes (parent roles with inheritance) | No | No |
+| Separation of duties | SSD supported (DSD planned) | No | No |
 | Argument matching | PCRE2 regex | Limited glob | No |
-| Policy format | JSON/CBOR | sudoers | doas.conf |
-| Separation of duties | Yes | No | No |
-| Policy immutability | chattr +i | File permissions | File permissions |
-| Performance (rules scaling) | O(1)-like | O(n) | O(n) |
-| Memory safety | Rust | C | C |
+| Binary integrity | SHA-224/256/384/512 hashes | SHA digest (1.9.15+) | No |
+| Policy format | JSON/CBOR (structured) | Custom sudoers syntax | Custom doas.conf |
+| Policy self-protection | chattr +i + CAP_LINUX_IMMUTABLE | visudo locking | File permissions |
+| Environment control | Per-task keep/delete/check/set | `-E`, env_keep | keepenv, setenv |
+| Performance | ~77% faster than sudo, scales well | Baseline | Similar to sudo |
+| Memory safety | Rust | C (or Rust via sudo-rs) | C |
+| Centralized policy | Planned (not yet) | LDAP-based | No |
+| Platform | Linux only (kernel >= 4.3) | Unix-wide | Unix-wide |
+
+### 2.8 Limitations
+
+- **Linux-only** — requires kernel >= 4.3 with specific capability features
+- **No centralized policy** — each host has its own local config (planned feature)
+- **No distribution packages** — must be built from source (Rust >= 1.83.0)
+- **Small community** — primarily academic origin (~1,129 commits, 19 releases)
+- **`capable` tool not production-ready** — eBPF capability detection is experimental
+- **No Dynamic Separation of Duties** — only static SoD currently supported
 
 ---
 
@@ -330,7 +485,7 @@ This is relevant for OpenClaw where command evaluation happens on every exec too
 
 | # | Requirement | OpenClaw Today | RootAsRole | Gap |
 |---|-------------|---------------|------------|-----|
-| 1 | **Explicit deny rules** | No. Only allowlist + deny-all + full. Cannot say "allow all EXCEPT rm -rf" | Capabilities-based deny (e.g., strip `CAP_LINUX_IMMUTABLE` from a role). Command matching is positive-only (allow) but role assignment is restrictive. | OpenClaw has no deny list for specific commands with arguments. The only "deny" is global (`security=deny`) which blocks everything. |
+| 1 | **Explicit deny rules** | No. Only allowlist + deny-all + full. Cannot say "allow all EXCEPT rm -rf" | Yes. Per-task `command blacklist add` + `command whitelist add`. Task default can be `deny-all` or `allow-all`. Capabilities also use add/sub (whitelist/blacklist). | OpenClaw has no deny list for specific commands with arguments. The only "deny" is global (`security=deny`) which blocks everything. |
 | 2 | **Argument-level matching** | Only for 7 safe-bin profiles with hardcoded flag validation. Allowlist entries match executable path only. | Full PCRE2 regex matching for arguments on every command rule. | OpenClaw cannot constrain what arguments an allowed executable receives. A user who can run `git` can run `git push --force` — no way to block specific flags. |
 | 3 | **Interactive approval** | Socket-based ask with allow-once / allow-always / deny. Configurable per-agent. Timeout with configurable fallback. | PAM-based authentication per execution. No persistent "allow-always" equivalent. | OpenClaw's interactive approval is **more flexible** for the AI agent use case. RootAsRole's PAM model is designed for human operators. |
 | 4 | **Execution context control** | Allowlist + safe bins + obfuscation detection + shell wrapper unwrapping. Sandbox with Docker caps/seccomp/apparmor. | Linux capabilities per task, environment variable control (keep/delete/set/check), user/group switching, umask. | OpenClaw lacks per-command capability control, environment variable governance, and user/group switching for host execution. Sandbox covers some of this via Docker. |
@@ -344,7 +499,7 @@ This is relevant for OpenClaw where command evaluation happens on every exec too
 
 **Use case:** "Allow `git` but deny `git push --force`". "Allow `npm` but deny `npm publish`". "Allow `rm` but deny `rm -rf /`".
 
-**RootAsRole approach:** RootAsRole doesn't have an explicit deny list either — instead, it uses positive-only rules within tasks. A command not matching any task rule is implicitly denied. The "deny" comes from omission + capability restriction.
+**RootAsRole approach:** RootAsRole actually supports both whitelist and blacklist within tasks. Via `chsr`, you can `command whitelist add` and `command blacklist add` for each task. The default task policy can be set to `deny-all` (then whitelist specific commands) or `allow-all` (then blacklist specific commands). Capabilities are also governed with add/sub (whitelist/blacklist) semantics.
 
 **Recommendation:** OpenClaw should add an explicit deny list with higher precedence than the allowlist. This is more intuitive than the RootAsRole approach for the AI agent use case.
 
